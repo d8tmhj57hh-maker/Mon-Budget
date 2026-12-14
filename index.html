@@ -1726,7 +1726,7 @@ async function initOnglets(){
   for(const a of ANNEES){if(!ex.includes(`TX_${a}`))await ecrire(`TX_${a}!A1:J1`,[['id','date','type','cat','projet','desc','montant','note','pointe','montant_reel']]);}
   if(!ex.includes('Prog'))await ecrire('Prog!A1:H1',[['id','nom','type','cat','annee','mois','montant','actif']]);
   if(!ex.includes('Soldes'))await ecrire('Soldes!A1:B1',[['date','solde']]);
-  if(!ex.includes('Epargne'))await ecrire('Epargne!A1:N1',[['Livret','Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Août','Septembre','Octobre','Novembre','Décembre']]);
+  if(!ex.includes('Epargne'))await ecrire('Epargne!A1:O1',[['Livret','Janvier','Février','Mars','Avril','Mai','Juin','Juillet','Août','Septembre','Octobre','Novembre','Décembre','Annee']]);
   if(!ex.includes('Parametres'))await sauvegarderParams(true);
 }
 
@@ -1753,7 +1753,24 @@ async function chargerTout(){
     E.prog=Object.values(map);
   }catch(e){E.prog=[];}
   try{const rows=await lire('Soldes!A2:B');E.pts=rows.filter(r=>r[0]).map(r=>({date:r[0],solde:parseNum(r[1])}));E.pts.sort((a,b)=>a.date.localeCompare(b.date));}catch(e){E.pts=[];}
-  try{const rows=await lire('Epargne!A2:N');E.epargne=rows.filter(r=>r[0]).map(r=>({livret:r[0],mois:r.slice(1,13).map(v=>v?parseNum(v):null)}));}catch(e){E.epargne=[];}
+  try{
+    const rows=await lire('Epargne!A2:O');
+    // Une ligne par (livret × année). Les lignes créées avant l'ajout de la colonne
+    // « Annee » (colonne O) n'ont pas d'année : elles datent toutes de 2026
+    // (fonctionnalité introduite en 2026). On leur attribue cette année et on
+    // l'inscrit dans le Sheet, sinon une saisie 2027 écraserait les soldes 2026.
+    const aMigrer=[];
+    E.epargne=[];
+    rows.forEach((r,i)=>{
+      if(!r[0])return;
+      let an=r[13]?String(r[13]).trim():'';
+      if(!an){an=EP_ANNEE_HERITEE;aMigrer.push({range:`Epargne!O${i+2}`,values:[[an]]});}
+      E.epargne.push({livret:r[0],annee:an,mois:r.slice(1,13).map(v=>v?parseNum(v):null)});
+    });
+    if(aMigrer.length){
+      try{await ecrireLot([{range:'Epargne!O1',values:[['Annee']]},...aMigrer]);}catch(e){}
+    }
+  }catch(e){E.epargne=[];}
   E.projets=[...new Set(E.tx.filter(t=>t.projet).map(t=>t.projet))];majDL();
   // Les catégories réellement utilisées (ex: dans les éléments programmés comme EDF)
   // ne sont connues qu'une fois E.prog et POLES chargés ; on régénère donc ici
@@ -2169,7 +2186,7 @@ function affBudget(){
   // ÉPARGNE
   h+=`<tr class="ch z-ep"><td colspan="${nc}"><span class="ch-lbl">Épargne (soldes)</span></td></tr>`;
   LIVRETS.forEach((liv,idxLiv)=>{
-    const ep=E.epargne.find(e=>e.livret===liv);
+    const ep=epDe(liv,E.annee);
     const ctrlLiv=E.editionBudget?
       `<span class="reord"><button onclick="deplacerLivret(${idxLiv},-1)" aria-label="Monter">▲</button><button onclick="deplacerLivret(${idxLiv},1)" aria-label="Descendre">▼</button></span>
        <span class="ic-edit-cat" onclick="renommerLivretDepuisBudget('${escJs(liv)}')">✏️</span><span class="ic-edit-cat" onclick="supprimerLivretDepuisBudget('${escJs(liv)}')">🗑️</span>`:'';
@@ -2193,12 +2210,12 @@ function affBudget(){
   h+=`<tr class="lt z-ep"><td>Total épargne</td>`;
   let totDernier=0;let totPremier=0;
   MOIS.forEach((_,i)=>{
-    const s=LIVRETS.reduce((a,liv)=>{const ep=E.epargne.find(e=>e.livret===liv);return a+(ep&&ep.mois[i]!==null&&ep.mois[i]!==undefined&&ep.mois[i]>0?ep.mois[i]:0);},0);
+    const s=LIVRETS.reduce((a,liv)=>{const ep=epDe(liv,E.annee);return a+(ep&&ep.mois[i]!==null&&ep.mois[i]!==undefined&&ep.mois[i]>0?ep.mois[i]:0);},0);
     h+=`<td class="tp">${s?fmtDec(s):'—'}</td>`;
   });
   // Calculer évolution totale
   LIVRETS.forEach(liv=>{
-    const ep=E.epargne.find(e=>e.livret===liv);if(!ep)return;
+    const ep=epDe(liv,E.annee);if(!ep)return;
     const vals=ep.mois.filter(v=>v!==null&&v!==undefined&&v>0);
     if(vals.length>=1){totDernier+=vals[vals.length-1];totPremier+=vals[0];}
   });
@@ -3815,16 +3832,26 @@ function suppProg(id){
 }
 
 // ── ÉPARGNE ──
+// Année attribuée aux lignes de l'onglet Epargne antérieures à la colonne « Annee ».
+const EP_ANNEE_HERITEE='2026';
+// Soldes d'un livret pour une année donnée (null si rien de saisi)
+function epDe(liv,an){return E.epargne.find(e=>e.livret===liv&&e.annee===String(an))||null;}
+// Dernier solde connu d'un livret, toutes années confondues
+function dernierSoldeLivret(liv){
+  const eps=E.epargne.filter(e=>e.livret===liv).sort((a,b)=>b.annee.localeCompare(a.annee));
+  for(const ep of eps){const vals=ep.mois.filter(v=>v!==null&&v!==undefined&&v>0);if(vals.length)return vals[vals.length-1];}
+  return null;
+}
 function affEpargne(){
   const el=document.getElementById('ban-ep');const gel=document.getElementById('grille-ep');
   if(!el||!gel)return;
   let totEp=0;
-  LIVRETS.forEach(liv=>{const ep=E.epargne.find(e=>e.livret===liv);if(ep){const vals=ep.mois.filter(v=>v!==null&&v!==undefined);if(vals.length)totEp+=vals[vals.length-1];}});
+  LIVRETS.forEach(liv=>{const d=dernierSoldeLivret(liv);if(d)totEp+=d;});
   el.innerHTML=`<div class="lb">Total épargne</div><div class="gr">${fmtDec(totEp)}</div><div class="su">Derniers soldes connus</div>`;
   let h='';
   LIVRETS.forEach(liv=>{
-    const ep=E.epargne.find(e=>e.livret===liv);
-    h+=`<div style="margin-bottom:10px"><p style="font-size:.78rem;font-weight:600;margin-bottom:6px">${esc(liv)}</p>`;
+    const ep=epDe(liv,E.annee);
+    h+=`<div style="margin-bottom:10px"><p style="font-size:.78rem;font-weight:600;margin-bottom:6px">${esc(liv)} <span style="font-weight:400;color:var(--txl)">· ${esc(E.annee)}</span></p>`;
     h+=`<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:5px">`;
     MOIS.forEach((m,i)=>{const v=ep?ep.mois[i]:null;h+=`<div style="text-align:center;padding:5px 3px;background:${v?'var(--vec)':'rgba(0,0,0,.03)'};border-radius:7px"><div style="font-size:.6rem;color:var(--txl)">${m.substring(0,3)}</div><div style="font-weight:600;font-size:.75rem;color:${v?'var(--ve)':'var(--txl)'};">${v?fmtDec(v):'—'}</div></div>`;});
     h+=`</div></div>`;
@@ -3834,21 +3861,21 @@ function affEpargne(){
 
 function ouvrirSaisieEp(miInit){
   const miDefaut=miInit!==undefined?miInit:new Date().getMonth();
-  affFormEp(miDefaut);
+  affFormEp(miDefaut,E.annee);
   document.getElementById('ov-ep').classList.add('v');
 }
 
-function affFormEp(mi){
-  const selAn=`<select id="ep-annee" onchange="affFormEp(parseInt(document.getElementById('ep-mois').value))" style="padding:8px 10px;border:1.5px solid var(--bo);border-radius:9px;font-family:Inter,sans-serif;font-size:.875rem;outline:none;margin-right:8px">${ANNEES.map(a=>`<option value="${a}" ${a===E.annee?'selected':''}>${a}</option>`).join('')}</select>`;
+function affFormEp(mi,anInit){
+  const an=anInit||document.getElementById('ep-annee')?.value||E.annee;
+  const selAn=`<select id="ep-annee" onchange="affFormEp(parseInt(document.getElementById('ep-mois').value))" style="padding:8px 10px;border:1.5px solid var(--bo);border-radius:9px;font-family:Inter,sans-serif;font-size:.875rem;outline:none;margin-right:8px">${ANNEES.map(a=>`<option value="${a}" ${a===an?'selected':''}>${a}</option>`).join('')}</select>`;
   const selMois=`<select id="ep-mois" onchange="affFormEp(parseInt(this.value))" style="padding:8px 10px;border:1.5px solid var(--bo);border-radius:9px;font-family:Inter,sans-serif;font-size:.875rem;outline:none;flex:1">${MOIS.map((m,i)=>`<option value="${i}" ${i===mi?'selected':''}>${m}</option>`).join('')}</select>`;
-  const an=document.getElementById('ep-annee')?.value||E.annee;
   let html=`<div class="mh"></div><button class="bf" onclick="fOv('ov-ep')">✕</button>
     <h2>Soldes épargne</h2>
     <p style="font-size:.8rem;color:var(--txl);margin-bottom:12px;">Saisissez les soldes depuis votre appli bancaire pour le mois choisi.</p>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:16px">${selAn}${selMois}</div>`;
   // Lire les valeurs existantes pour ce mois
   LIVRETS.forEach((liv,i)=>{
-    const ep=E.epargne.find(e=>e.livret===liv);
+    const ep=epDe(liv,an);
     const v=ep&&ep.mois[mi]!==null&&ep.mois[mi]!==undefined?ep.mois[mi]:'';
     html+=`<div class="ch3 cm3"><label>${esc(liv)}</label><input type="number" id="ep-inp-${i}" step="0.01" inputmode="decimal" value="${v}" placeholder="Ex : 8235.26"/></div>`;
   });
@@ -3867,7 +3894,8 @@ async function saveEp(mi,an){
   if(msgEl){msgEl.style.display='block';msgEl.style.background='rgba(26,47,74,.07)';msgEl.style.color='var(--txl)';msgEl.style.border='1px solid var(--bo)';msgEl.textContent='Enregistrement en cours...';}
   if(btnEl)btnEl.disabled=true;
   try{
-    const rows=await lire('Epargne!A2:N');
+    an=String(an);
+    const rows=await lire('Epargne!A2:O');
     let nb=0;
     for(let i=0;i<LIVRETS.length;i++){
       const liv=LIVRETS[i];
@@ -3875,15 +3903,15 @@ async function saveEp(mi,an){
       if(isNaN(val)||val<0)continue;
       nb++;
       // Mettre à jour en mémoire
-      let ep=E.epargne.find(e=>e.livret===liv);
-      if(!ep){ep={livret:liv,mois:Array(12).fill(null)};E.epargne.push(ep);}
+      let ep=epDe(liv,an);
+      if(!ep){ep={livret:liv,annee:an,mois:Array(12).fill(null)};E.epargne.push(ep);}
       ep.mois[mi]=val;
-      // Mettre à jour dans Sheets
-      const idx=rows.findIndex(r=>r[0]===liv);
+      // Mettre à jour dans Sheets : la ligne de CE livret pour CETTE année
+      const idx=rows.findIndex(r=>r[0]===liv&&String(r[13]||EP_ANNEE_HERITEE).trim()===an);
       if(idx>=0){
         await ecrire(`Epargne!${colLetter(mi+2)}${idx+2}`,[[val]]);
       } else {
-        const lg=Array(13).fill('');lg[0]=liv;lg[mi+1]=val;
+        const lg=Array(14).fill('');lg[0]=liv;lg[mi+1]=val;lg[13]=an;
         await ajouter('Epargne',lg);
         rows.push(lg); // mettre à jour le cache local
       }
@@ -4100,12 +4128,11 @@ function renommerLivretDepuisBudget(ancienNom){
     toast('Renommage en cours...');
     try{
       LIVRETS=LIVRETS.map(l=>l===ancienNom?nv:l);
-      const ep=E.epargne.find(e=>e.livret===ancienNom);
-      if(ep)ep.livret=nv;
+      E.epargne.forEach(ep=>{if(ep.livret===ancienNom)ep.livret=nv;});
       // Met aussi à jour le nom dans la feuille Epargne (colonne A) pour conserver l'historique des soldes déjà saisis
-      const rows=await lire('Epargne!A2:N');
-      const idx=rows.findIndex(r=>r[0]===ancienNom);
-      if(idx>=0)await ecrire(`Epargne!A${idx+2}`,[[nv]]);
+      const rows=await lire('Epargne!A2:O');
+      const maj=[];rows.forEach((r,i)=>{if(r[0]===ancienNom)maj.push({range:`Epargne!A${i+2}`,values:[[nv]]});});
+      await ecrireLot(maj);
       await sauvegarderParams();
       affBudget();affEpargne();
       toast('"'+ancienNom+'" renommé en "'+nv+'" ✓');
@@ -4346,13 +4373,13 @@ async function genererVueSheets(){
     // ── ÉPARGNE ──
     lignes.push(['── ÉPARGNE (soldes) ──',...Array(13).fill('')]);
     LIVRETS.forEach(liv=>{
-      const ep=E.epargne.find(e=>e.livret===liv);
+      const ep=epDe(liv,an);
       let der=0;
       const vals=MOIS.map((_,i)=>{const v=ep?ep.mois[i]:null;if(v!==null&&v!==undefined)der=v;return v!==null&&v!==undefined?v:'';});
       lignes.push([liv,...vals,der||'']);
     });
     // Total épargne
-    const totEpMois=MOIS.map((_,i)=>LIVRETS.reduce((a,liv)=>{const ep=E.epargne.find(e=>e.livret===liv);return a+(ep&&ep.mois[i]!==null&&ep.mois[i]!==undefined?ep.mois[i]:0);},0));
+    const totEpMois=MOIS.map((_,i)=>LIVRETS.reduce((a,liv)=>{const ep=epDe(liv,an);return a+(ep&&ep.mois[i]!==null&&ep.mois[i]!==undefined?ep.mois[i]:0);},0));
     let derEp=0;totEpMois.forEach(v=>{if(v)derEp=v;});
     lignes.push(['TOTAL ÉPARGNE',...totEpMois,derEp||'']);
     lignes.push(Array(14).fill(''));
